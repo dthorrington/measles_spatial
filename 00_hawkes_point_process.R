@@ -147,20 +147,31 @@ print(mle_params)
 # Calculate Branching Ratio (\eta)
 # \eta = \alpha represents the average number of secondary cases generated per primary case
 branching_ratio <- mle_params["alpha"]
-cat("Estimated Branching Ratio (\eta):", round(branching_ratio, 3), "\n")
+cat("Estimated Branching Ratio (\\eta):", round(branching_ratio, 3), "\n")
 
 # ------------------------------------------------------------------------------
 # 6. Spatio-Temporal Diagnostics & Second-Order Analysis (stpp)
 # ------------------------------------------------------------------------------
-# Estimate the Space-Time Inhomogeneous K-function (STIKhat)
-# Evaluates residual clustering against an inhomogeneous spatio-temporal Poisson process
+# Define s.region as a 2-column matrix of bounding box vertices
+s_region_matrix <- matrix(
+  c(
+    observation_window$xrange[1], observation_window$yrange[1],
+    observation_window$xrange[2], observation_window$yrange[1],
+    observation_window$xrange[2], observation_window$yrange[2],
+    observation_window$xrange[1], observation_window$yrange[2],
+    observation_window$xrange[1], observation_window$yrange[1]
+  ),
+  ncol = 2, 
+  byrow = TRUE
+)
 
+# Estimate the Space-Time Inhomogeneous K-function (STIKhat)
 stik_analysis <- STIKhat(
   xyt = measles_stpp,
-  s.region = bbox(as.polyg(observation_window)),
+  s.region = s_region_matrix,
   t.region = time_span,
   lambda = eval_bg_spatial(measles_data$x, measles_data$y) * mle_params["mu0"]
 )
 
-# Plot space-time inhomogeneous K-function surfaces
-plot(stik_analysis, option = "Kest")
+# Plot space-time inhomogeneous K-function using stpp's dedicated plotK function
+plotK(stik_analysis)

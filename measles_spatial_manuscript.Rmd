@@ -1,0 +1,15 @@
+---
+title: "Spatio-Temporal Dynamics of Measles Transmission Modulated by Regional MMR
+  Coverage in France"
+author: "Dominic Thorrington"
+date: "`r Sys.Date()`"
+output:
+  word_document: default
+bibliography: references.bib
+csl: "mathematical-biosciences.csl"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
