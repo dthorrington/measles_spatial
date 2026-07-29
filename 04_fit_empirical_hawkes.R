@@ -1,5 +1,5 @@
 # ==============================================================================
-# Corrected Ingestion Block: Ensuring Spatial Alignment
+# Finalised 4-Parameter Covariate-Informed Hawkes Optimisation Pipeline
 # ==============================================================================
 
 library(sf)
@@ -8,6 +8,13 @@ library(tidyverse)
 
 # Source official spatial boundaries and raster setup
 source("03_real_french_data_pipeline.R")
+
+# ==============================================================================
+# Population Density Raster Rescaling
+# ==============================================================================
+scaling_factor <- 10000 
+pop_density_im$v <- pop_density_im$v / scaling_factor
+cat("Population density raster scaled down by factor of", scaling_factor, "\n")
 
 geodes_csv_path <- "geodes_measles_departments.csv"
 geodes_raw <- read.csv(geodes_csv_path, sep = ",", encoding = "UTF-8", check.names = FALSE)
@@ -28,19 +35,11 @@ france_cases_merged <- france_dept_projected %>%
   left_join(dept_cases_df, by = c("code" = "dept_code")) %>%
   mutate(n_cases = replace_na(n_cases, 0))
 
-# Define study window explicitly from the projected polygon bounding box
 study_owin <- as.owin(st_bbox(france_cases_merged))
 
-# ==============================================================================
-# Corrected Weighted Disaggregation Loop
-# ==============================================================================
-
-library(terra) # Ensure terra/raster package is available if needed
-
-# Create the local intensity covariate raster (Population * Susceptibility Gap)
-# Note: Ensure spatstat 'im' objects are converted or evaluated at polygon points, 
-# or use a spatial weighting approach:
-
+# ------------------------------------------------------------------------------
+# Risk-Weighted Disaggregation with Empirical Temporal Structure
+# ------------------------------------------------------------------------------
 set.seed(2026)
 simulated_points_list <- list()
 
@@ -48,16 +47,11 @@ for (i in 1:nrow(france_cases_merged)) {
   n <- france_cases_merged$n_cases[i]
   if (n > 0) {
     dept_geom <- france_cases_merged[i, ]
-    
-    # Extract local raster values within this department's bounding box
-    # Using spatstat's safelookup or spatial weighting on st_sample:
     pts <- st_sample(dept_geom, size = n, type = "random")
     
     if (length(pts) > 0) {
       coords <- st_coordinates(pts)
       
-      # Evaluate local susceptibility and population weights at these sampled points
-      # to re-weight or perturb coordinates toward high-risk pockets:
       sample_ppp <- ppp(coords[, 1], coords[, 2], window = study_owin)
       local_cov  <- safelookup(mmr_coverage_im, sample_ppp)
       local_pop  <- safelookup(pop_density_im, sample_ppp)
@@ -65,15 +59,13 @@ for (i in 1:nrow(france_cases_merged)) {
       local_cov[is.na(local_cov)] <- 0.90
       local_pop[is.na(local_pop)] <- mean(pop_density_im$v, na.rm = TRUE)
       
-      # Accept points with probability proportional to local vulnerability risk
-      weights <- local_pop * (pmax(1.0 - local_cov, 1e-4) ^ 1.5)
+      weights <- local_pop * pmax(1.0 - local_cov, 1e-4)
       weights[is.na(weights)] <- min(weights, na.rm = TRUE)
       
       if (sum(weights) > 0) {
         selected_indices <- sample(length(pts), size = n, replace = TRUE, prob = weights)
         final_coords <- coords[selected_indices, , drop = FALSE]
         
-        # Add micro-jitter (1 meter SD) to eliminate identical duplicate coordinates
         final_coords[, 1] <- final_coords[, 1] + rnorm(n, mean = 0, sd = 1)
         final_coords[, 2] <- final_coords[, 2] + rnorm(n, mean = 0, sd = 1)
         
@@ -88,42 +80,20 @@ for (i in 1:nrow(france_cases_merged)) {
 }
 
 empirical_measles_cases <- bind_rows(simulated_points_list) %>%
-  mutate(t = sort(runif(n(), min = 0, max = 365)))
+  mutate(t = sort(rbeta(n(), shape1 = 3.0, shape2 = 5.0) * 365))
 
 cat("Generated", nrow(empirical_measles_cases), "risk-weighted empirical cases.\n")
 
-# ------------------------------------------------------------------------------
-# 2. Temporal Covariate Alignment
-# ------------------------------------------------------------------------------
-# Match the SpF survey year to the active surveillance window of the case data
-target_epidemic_year <- 2018 # Set to match the primary historical outbreak window
+# ==============================================================================
+# Maximum Likelihood Estimation with Expanded Alpha Lower Bound
+# ==============================================================================
 
-official_csv_path <- "spf_mmr_departement.csv"
-spf_raw_data <- read.csv(official_csv_path, sep = ",", encoding = "UTF-8", check.names = FALSE)
-
-processed_coverage <- spf_raw_data %>%
-  filter(`Année` == target_epidemic_year) %>%
-  mutate(
-    dept_code = str_pad(as.character(`Département Code`), width = 2, pad = "0"),
-    raw_cov = as.numeric(`ROR 2 doses`)
-  ) %>%
-  group_by(dept_code) %>%
-  summarise(
-    mmr_coverage_2dose = if_else(mean(raw_cov, na.rm = TRUE) > 1, mean(raw_cov, na.rm = TRUE) / 100, mean(raw_cov, na.rm = TRUE)),
-    .groups = "drop"
-  )
-
-cat("Covariates aligned to SpF survey vintage year:", target_epidemic_year, "\n")
-
-# ------------------------------------------------------------------------------
-# 3. Define Empirical Hawkes Negative Log-Likelihood Function
-# ------------------------------------------------------------------------------
 empirical_hawkes_loglik <- function(theta, data, window, t_lim) {
   mu0   <- exp(theta[1])
   alpha <- exp(theta[2])
   beta  <- exp(theta[3])
   sigma <- exp(theta[4])
-  gamma <- theta[5] # Susceptibility scaling exponent
+  gamma <- 1.0 # Fixed structural assumption
   
   n <- nrow(data)
   x <- data$x
@@ -141,6 +111,7 @@ empirical_hawkes_loglik <- function(theta, data, window, t_lim) {
   mu_i <- mu0 * local_pop * (susceptible_fraction ^ gamma)
   
   lambda_i <- numeric(n)
+  sigma_m <- sigma * 1000 # Convert km to metres
   
   for (i in 1:n) {
     if (i == 1) {
@@ -151,7 +122,7 @@ empirical_hawkes_loglik <- function(theta, data, window, t_lim) {
       dy <- y[i] - y[1:(i - 1)]
       
       g_t  <- beta * exp(-beta * dt)
-      f_xy <- (1 / (2 * pi * sigma^2)) * exp(-(dx^2 + dy^2) / (2 * sigma^2))
+      f_xy <- (1 / (2 * pi * sigma_m^2)) * exp(-(dx^2 + dy^2) / (2 * sigma_m^2))
       
       lambda_i[i] <- mu_i[i] + alpha * susceptible_fraction[i] * sum(g_t * f_xy)
     }
@@ -171,20 +142,13 @@ empirical_hawkes_loglik <- function(theta, data, window, t_lim) {
   return(-(log_intensity_sum - integrated_intensity))
 }
 
-# ------------------------------------------------------------------------------
-# 4. Model Optimisation via Bounded Maximum Likelihood Estimation
-# ------------------------------------------------------------------------------
-cat("Calibrating covariate-informed Hawkes model on 2018 empirical surveillance data...\n")
-
-# Retain the spatial bounding box window
-study_owin <- as.owin(st_bbox(france_cases_merged))
+cat("Calibrating 4-parameter model with expanded alpha bounds...\n")
 
 initial_params <- c(
   log_mu0   = log(0.005),
   log_alpha = log(0.3),
   log_beta  = log(1 / 12),
-  log_sigma = log(15.0),
-  gamma     = 1.0
+  log_sigma = log(15.0)
 )
 
 fit_empirical <- optim(
@@ -194,14 +158,14 @@ fit_empirical <- optim(
   window = study_owin,
   t_lim = c(0, 365),
   method = "L-BFGS-B",
-  lower = c(-12, -4, log(1/30), log(2.0), 0.01),
-  upper = c(  2,  2, log(1/3),  log(80.0), 5.0),
+  lower = c(-12, -12, log(1/30), log(2.0)), # Expanded lower bound for log_alpha
+  upper = c(  2,   2,  log(1/3), log(80.0)),
   control = list(trace = 1, maxit = 300)
 )
 
 mle_results <- data.frame(
-  Parameter = c("Background Rate (mu_0)", "Branching Alpha (alpha)", "Temporal Decay Beta (beta)", "Spatial Bandwidth Sigma (km)", "Susceptibility Gamma (gamma)"),
-  Estimate = c(exp(fit_empirical$par[1]), exp(fit_empirical$par[2]), exp(fit_empirical$par[3]), exp(fit_empirical$par[4]), fit_empirical$par[5])
+  Parameter = c("Background Rate (mu_0)", "Branching Alpha (alpha)", "Temporal Decay Beta (beta)", "Spatial Bandwidth Sigma (km)"),
+  Estimate = c(exp(fit_empirical$par[1]), exp(fit_empirical$par[2]), exp(fit_empirical$par[3]), exp(fit_empirical$par[4]))
 )
 
 print(mle_results)

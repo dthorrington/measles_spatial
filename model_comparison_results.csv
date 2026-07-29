@@ -1,0 +1,4 @@
+"Model_Specification","Log_Likelihood","Information_Criterion","Criterion_Type","Residual_Morans_I","Morans_p_value"
+"Poisson GLM",-2960.54,5927.07,"AIC",0.264,6.26e-06
+"Negative Binomial GLM",-421.07,850.14,"AIC",0.256,1.42e-05
+"Leroux CAR (Bayesian)",NA,590.15,"DIC",-0.09,0.882
